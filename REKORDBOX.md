@@ -13,8 +13,8 @@ This edition of Zotify includes tailored features and optimizations for **Pionee
   Accurate Vorbis Comment tags automatically written to every audio file:
   - **Title** (`TITLE`) & **Artist** (`ARTIST`)
   - **Album** (`ALBUM`) & **Album Artist** (`ALBUMARTIST`)
-  - **Track Number** & **Disc Number** (`TRACKNUMBER`, `DISCNUMBER`, `TRACKTOTAL`)
-  - **Release Year** (`DATE`)
+  - **Track Number** & **Disc Number** (`TRACKNUMBER`, `DISCNUMBER`, `TRACKTOTAL`, `DISCTOTAL`)
+  - **Release Year / Date & Label** (`DATE`, `YEAR`, `LABEL`)
   - **Genre** (`GENRE`)
   - **ISRC Code** (`ISRC`) — enables Pioneer CDJ/Rekordbox duplicate detection and track history.
   

@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import re
 import sys
 from binascii import hexlify
@@ -183,16 +184,15 @@ class Config:
     
     @classmethod
     def load(cls, args) -> None:
-        config_str = args.config_location
-        if not config_str:
-            config_dir_or_file = cls._default_path()
-        else:
-            config_dir_or_file = Path(config_str).expanduser()
+        cmd_args: dict = vars(args)
+        config_str = safe_typecast(cmd_args, CONFIG_LOCATION.lower(), str)
+        if not config_str:  config_dir_or_file = cls._default_path()
+        else:               config_dir_or_file = Path(config_str).expanduser()
         config_path = ensure_real_file(config_dir_or_file, CONFIG_FILE)
         
-        # Debug Check (guarantee at top of config)
-        cmd_args: dict = vars(args)
-        cls.Values[DEBUG] = safe_typecast(cmd_args, DEBUG.lower(), bool)
+        # Debug Checks (guarantee at top of config)
+        cls.Values[DEBUG]     = safe_typecast(cmd_args, DEBUG.lower(),     bool)
+        cls.Values[TEST_MODE] = safe_typecast(cmd_args, TEST_MODE.lower(), bool)
         
         # Load default values
         for cfg, cfg_setup in CONFIG_VALUES.items():
@@ -207,8 +207,8 @@ class Config:
             with open(config_path, encoding='utf-8') as config_file:
                 jsonvalues: dict[str, dict[str, Any]] = json.load(config_file)
             for cfg in jsonvalues:
-                if cfg == DEBUG and not cls.Values[DEBUG]:
-                    cls.Values[DEBUG] = safe_typecast(jsonvalues, cfg, bool)
+                if cfg in {DEBUG, TEST_MODE} and not cls.Values[cfg]: # latch ON cfg
+                    cls.Values[cfg] = safe_typecast(jsonvalues, cfg, bool)
                 elif cfg in CONFIG_VALUES:
                     cls.Values[cfg] = safe_typecast(jsonvalues, cfg, CONFIG_VALUES[cfg][TYPE])
                 elif cfg in DEPRECIATED_CONFIGS: # keep, warn, and place at the bottom (don't delete)
@@ -222,9 +222,8 @@ class Config:
                 config_path = config_path.with_stem(config_path.stem + "_DEBUG")
             with open(config_path, 'w', encoding='utf-8') as debug_file:
                 json.dump({k: str(v) for k, v in cls.Values.items()}, debug_file, indent=4)
-            real_debug = cls.Values[DEBUG]; cls.Values[DEBUG] = True
-            Printer.hashtaged(PrintChannel.DEBUG, f"{config_path.name} saved to {Path(config_path).resolve().parent}")
-            cls.Values[DEBUG] = real_debug
+            with cls.temporary_config(DEBUG, True, bool):
+                Printer.hashtaged(PrintChannel.DEBUG, f"{config_path.name} saved to {Path(config_path).resolve().parent}")
         
         # Override config from commandline arguments
         for cfg in CONFIG_VALUES:
@@ -239,9 +238,6 @@ class Config:
         
         if cls.debug() or args.update_archive or args.verify_library:
             cls.Values[UPDATE_ARCHIVE] = True
-        
-        if args.test:
-            cls.Values[TEST_MODE] = True
     
     @classmethod
     def get(cls, key: str) -> Any:
@@ -253,9 +249,10 @@ class Config:
     
     @classmethod
     @contextmanager
-    def temporary_config(cls, cfg: str, temp_value):
+    def temporary_config(cls, cfg: str, temp_value, cfg_type: type | None = None):
         original_val = cls.get(cfg)
-        cls.Values[cfg] = safe_typecast({cfg: temp_value}, cfg, CONFIG_VALUES[cfg][TYPE])
+        cfg_type = CONFIG_VALUES[cfg][TYPE] if cfg in CONFIG_VALUES and cfg_type is None else cfg_type
+        cls.Values[cfg] = safe_typecast({cfg: temp_value}, cfg, cfg_type)
         try:
             yield
         finally:
@@ -581,22 +578,18 @@ class Config:
     def get_zmd_export_location(cls) -> PurePath:
         if cls.get(EXPORT_ZMD_LOCATION) == '':
             zmd_path = cls.get_root_path() / ".zmd"
-            Path(zmd_path).touch()
         else:
             zmd_path = cls.get(EXPORT_ZMD_LOCATION)
             if zmd_path[0] == ".":
                 zmd_path = cls.get_root_path() / PurePath(zmd_path).relative_to(".")
             zmd_path = PurePath(Path(zmd_path).expanduser())
+        if zmd_path.stem == ".zmd": Path(zmd_path).touch()
         return zmd_path
     
     # API Options
     @classmethod
     def get_api_client_id(cls) -> str:
-        client_id = cls.get(API_CLIENT_ID)
-        if not client_id:
-            from librespot.core import MercuryRequests
-            return MercuryRequests.keymaster_client_id
-        return client_id
+        return cls.get(API_CLIENT_ID)
     
     @classmethod
     def get_api_credentials_location(cls) -> PurePath:
@@ -793,6 +786,15 @@ class LoginHandler:
         cls.SESSION = cls.SESSION_BUILDER.create()
     
     @classmethod
+    def login5_reconnect(cls) -> Session:
+        try: cls.SESSION.reconnect()
+        except:
+            Printer.hashtaged(PrintChannel.MANDATORY, 'RECONNECT FAILED, REBUILDING SESSION FROM SCRATCH AFTER DELAY')
+            sleep(10)
+            cls.SESSION = cls.SESSION_BUILDER.create()
+        return cls.SESSION
+    
+    @classmethod
     def attempt_login(cls, args) -> None:
         if not cls.SESSION:
             try:
@@ -800,10 +802,12 @@ class LoginHandler:
                 if creds:
                     if creds.get("type") == OAuth.OAUTH_PKCE_TOKEN:
                         client_id = creds.get("client_id") or MercuryRequests.keymaster_client_id
-                        cls.OAUTH = cls.create_oauth(client_id).ingest_token_response(creds)
-                        cls.OAUTH.refresh_token()
+                        oauth_obj = cls.create_oauth(client_id).ingest_token_response(creds)
+                        oauth_obj.refresh_token()
+                        if Zotify.CONFIG.permit_client_api() and client_id == Zotify.CONFIG.get_api_client_id():
+                            cls.OAUTH = oauth_obj
                         if client_id == MercuryRequests.keymaster_client_id:
-                            cls.SESSION_BUILDER.login_credentials = cls.OAUTH.get_credentials()
+                            cls.SESSION_BUILDER.login_credentials = oauth_obj.get_credentials()
                             cls.SESSION = cls.SESSION_BUILDER.create()
                     else:
                         cls.login5_cred_login(creds)
@@ -841,12 +845,10 @@ class LoginHandler:
     def save_credentials(cls) -> None:
         if not Zotify.CONFIG.get_save_credentials():
             return
-        if cls.OAUTH:
-            cls.OAUTH.save_creds(Zotify.CONFIG.get_credentials_location())
-        elif cls.SESSION:
+        if cls.SESSION:
             with open(Zotify.CONFIG.get_credentials_location(), "w") as f:
                 json.dump(cls.SESSION.credentials(), f)
-        if cls.OAUTH and Zotify.CONFIG.permit_client_api() and str(Zotify.CONFIG.get_api_credentials_location()) != str(Zotify.CONFIG.get_credentials_location()):
+        if cls.OAUTH:
             cls.OAUTH.save_creds(Zotify.CONFIG.get_api_credentials_location())
     
     @classmethod
@@ -891,6 +893,8 @@ class Zotify:
     TOTAL_API_CALLS         : int                       = None
     DATETIME_LAUNCH         : str                       = None
     METADATA_CACHE          : dict                      = {}
+    _METADATA_CACHE_LOADED  : bool                      = False
+    _CACHE_BYTES_PREFIX     : str                       = "</bytes/>"
     
     @classmethod
     def get_metadata_cache_file(cls) -> Path:
@@ -904,36 +908,75 @@ class Zotify:
         return cache_dir / 'metadata_cache.json'
 
     @classmethod
-    def load_metadata_cache(cls):
+    def _cache_decode_value(cls, val: Any) -> Any:
+        if isinstance(val, str) and val.startswith(cls._CACHE_BYTES_PREFIX):
+            return b64decode(val.removeprefix(cls._CACHE_BYTES_PREFIX).encode('ascii'))
+        if isinstance(val, list):
+            return [cls._cache_decode_value(item) for item in val]
+        return val
+
+    @classmethod
+    def _cache_decode_hook(cls, obj: dict) -> dict:
+        return {k: cls._cache_decode_value(v) for k, v in obj.items()}
+
+    @classmethod
+    def load_metadata_cache(cls) -> None:
+        if cls._METADATA_CACHE_LOADED:
+            return
         cache_file = cls.get_metadata_cache_file()
         if cache_file.exists():
             try:
                 with open(cache_file, 'r', encoding='utf-8') as f:
-                    cls.METADATA_CACHE = json.load(f)
+                    loaded = json.load(f, object_hook=cls._cache_decode_hook)
+                    if isinstance(loaded, dict):
+                        cls.METADATA_CACHE = loaded
             except Exception:
                 cls.METADATA_CACHE = {}
+        cls._METADATA_CACHE_LOADED = True
 
     @classmethod
-    def save_metadata_cache(cls):
+    def save_metadata_cache(cls) -> None:
         cache_file = cls.get_metadata_cache_file()
+        tmp_file = cache_file.with_suffix('.json.tmp')
+        def _json_default(obj: Any):
+            if isinstance(obj, bytes):
+                return cls._CACHE_BYTES_PREFIX + b64encode(obj).decode('ascii')
+            raise TypeError(f'Object of type {type(obj).__name__} is not JSON serializable')
         try:
-            with open(cache_file, 'w', encoding='utf-8') as f:
-                json.dump(cls.METADATA_CACHE, f, ensure_ascii=False)
+            with open(tmp_file, 'w', encoding='utf-8') as f:
+                json.dump(cls.METADATA_CACHE, f, ensure_ascii=False, default=_json_default)
+            os.replace(tmp_file, cache_file)
         except Exception:
-            pass
+            try:
+                tmp_file.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     @classmethod
     def get_cached_metadata(cls, uri: str) -> dict | None:
-        if not cls.METADATA_CACHE:
+        if not cls._METADATA_CACHE_LOADED:
             cls.load_metadata_cache()
         return cls.METADATA_CACHE.get(uri)
 
     @classmethod
-    def set_cached_metadata(cls, uri: str, data: dict):
-        if not cls.METADATA_CACHE:
+    def set_cached_metadata(cls, uri: str, data: dict, save: bool = True) -> None:
+        if not cls._METADATA_CACHE_LOADED:
             cls.load_metadata_cache()
         if data:
             cls.METADATA_CACHE[uri] = data
+            if save:
+                cls.save_metadata_cache()
+
+    @classmethod
+    def set_cached_metadata_bulk(cls, items: dict[str, dict]) -> None:
+        if not cls._METADATA_CACHE_LOADED:
+            cls.load_metadata_cache()
+        changed = False
+        for uri, data in items.items():
+            if data:
+                cls.METADATA_CACHE[uri] = data
+                changed = True
+        if changed:
             cls.save_metadata_cache()
     
     @classmethod
@@ -989,21 +1032,23 @@ class Zotify:
                       f'User Subscription Type: {"PREMIUM" if prem else "FREE"}\n' +
                       f'Zotify Version v{cls.VERSION}')
     
-    @staticmethod
-    def id_from_gid(gid: str) -> str:
-        return metadata.Id.b62.encode(b64decode(gid)).decode()
+    @classmethod
+    def reconnect(cls) -> None:
+        cls.SESSION = LoginHandler.login5_reconnect()
     
     @staticmethod
-    def hex_id_from_file_id(file_id: str) -> str:
-        return hexlify(b64decode(file_id)).decode()
+    def gid_to_bytes(gid: str) -> bytes:        return b64decode(gid)
+    @staticmethod
+    def gid_to_id(gid: str) -> str:             return metadata.Id.b62.encode(b64decode(gid)).decode()
+    @staticmethod
+    def file_id_to_hex_id(file_id: str) -> str: return hexlify(b64decode(file_id)).decode()
     
     @staticmethod
     def to_libre_content(ContClass: type, id: str) -> metadata.Id | None:
         try:
             libre_content_type: metadata.Id = getattr(metadata, ContClass.clsn + "Id")
             return libre_content_type.from_base62(id)
-        except:
-            return
+        except: return
     
     @staticmethod
     def api_status_str(status_code: int, http: Response = None) -> str:
@@ -1030,7 +1075,7 @@ class Zotify:
         while api_retry <= cls.CONFIG.get_retry_attempts():
             if api_retry:
                 Printer.hashtaged(PrintChannel.WARNING, f'API ERROR {retry_text}- RETRYING\n' +
-                                                        f'FAILED TO FETCH METADATA FOR {uri}'+
+                                                        f'FAILED TO FETCH METADATA FOR {uri}\n'+
                                                         f'{fallback_message}')
                 sleep(retry_delay)
             
@@ -1067,7 +1112,7 @@ class Zotify:
         while api_retry <= cls.CONFIG.get_retry_attempts():
             if api_retry:
                 Printer.hashtaged(PrintChannel.WARNING, f'API ERROR {retry_text}- RETRYING\n' +
-                                                        f'FAILED TO FETCH METADATA FOR {ContClass.uppers}'+
+                                                        f'FAILED TO FETCH METADATA FOR {ContClass.uppers}\n'+
                                                         f'{fallback_message}')
                 sleep(retry_delay)
             
@@ -1076,7 +1121,7 @@ class Zotify:
                 protos = cls.SESSION.api().get_metadata_4_multiple(content_ids)
                 resps = [MessageToDict(proto, preserving_proto_field_name=True) if proto else None for proto in protos]
                 for proto, resp in zip(protos, resps):
-                    if resp.get(GID): resp[GID] = proto.gid # use gid in bytes
+                    if resp and resp.get(GID): resp[GID] = proto.gid # use gid in bytes
                 break
             except ApiClient.StatusCodeException as e:
                 fallback_message = f'Status {e.code}:   \n{cls.api_status_str(e.code)}'
@@ -1091,9 +1136,9 @@ class Zotify:
         
         sleep(cls.CONFIG.get_fetch_delay())
         if api_retry <= cls.CONFIG.get_retry_attempts():
-            return resp
+            return resps
         Printer.hashtaged(PrintChannel.API_ERROR, f'RETRY LIMIT EXCEDED\n' +
-                                                    f'FAILED TO FETCH METADATA FOR {ContClass.uppers}')
+                                                  f'FAILED TO FETCH METADATA FOR {ContClass.uppers}')
         return {}
     
     @classmethod
@@ -1200,17 +1245,14 @@ class Zotify:
         return items
     
     @classmethod
-    def get_content_stream(cls, content, use_qual_pref: bool = True) -> Streamer | None:
+    def get_content_stream(cls, content, use_qual_pref: bool = True, allow_reconn: bool = True) -> Streamer | None:
         content_id = cls.to_libre_content(content.__class__, content.id)
         if not content_id: return
-        qual = cls.DOWNLOAD_QUALITY if use_qual_pref else cls.parse_dl_quality()[1]
-        Printer.logger(f'Fetching stream for {content.type_attr}:{content.id} at quality {qual.preferred.name}')
-        try:
-            if not content.file_ids or cls.FORCE_STREAM_API_CALLS:
-                risky_method = False
-                lds = cls.SESSION.content_feeder().load(content_id, qual, False, None)
-                return lds.input_stream if lds else None
-            risky_method = True
+        
+        def safe(qual: FormatOnlyAudioQuality) -> Streamer | None:
+            lds = cls.SESSION.content_feeder().load(content_id, qual, False, None)
+            return lds.input_stream if lds else None
+        def risky(qual: FormatOnlyAudioQuality) -> Streamer: # saves a few API calls, theoretically
             if getattr(content, EXTERNAL_URL, None):
                 url = cls.SESSION.client().head(content.external_url).url
                 return cls.SESSION.cdn().stream_external_episode(content, url, None)
@@ -1220,41 +1262,69 @@ class Zotify:
             streamer = cls.SESSION.cdn().stream_file(file, key, CdnFeedHelper.get_url(url), None)
             if streamer.stream().skip(0xA7) != 0xA7: raise IOError("Couldn't skip 0xa7 bytes!")
             return streamer
+        
+        def fail_print(e: Exception, pchan: PrintChannel, print_lines: str | None = None) -> None:
+            Printer.hashtaged(pchan, 'FAILED TO FETCH CONTENT STREAM' + (f'\n{print_lines}' if print_lines else ''))
+            Printer.logger("\n".join(str(a) for a in e.args), pchan)
+        def require_reconn(e: Exception) -> bool:
+            from errno import EBADF, ECONNRESET, ENOTCONN, EPIPE, ETIMEDOUT
+            return (isinstance(e, OSError) and e.errno in {EBADF, ECONNRESET, ENOTCONN, EPIPE, ETIMEDOUT}) \
+                or (isinstance(e, RuntimeError) and isinstance(e.args[0], str)
+                    and any(s in e.args[0] for s in {"Session is closed!", "Session isn't authenticated!"}))
+        def retry_reconn(e: Exception) -> Streamer | None:
+            if allow_reconn:
+                fail_print(e, PrintChannel.WARNING, f'SESSION FAILED TO CONNECT - ATTEMPTING RECONNECTION')
+                cls.reconnect()
+                return cls.get_content_stream(content, use_qual_pref=use_qual_pref, allow_reconn=False)
+            else:
+                fail_print(e, PrintChannel.ERROR, f'SESSION FAILED TO CONNECT - NO RECONNECTION ALLOWED')
+                raise ConnectionRefusedError('Session connection refused, aborting Query') from None
+        def retry_qual(e: Exception) -> Streamer | None:
+            if use_qual_pref:
+                preference = cls.DOWNLOAD_QUALITY.preferred.name
+                fail_print(e, PrintChannel.WARNING, f'PREFERED AUDIO QUALITY {preference} NOT AVAILABLE - FALLING BACK TO AUTO')
+                return cls.get_content_stream(content, use_qual_pref=False, allow_reconn=allow_reconn)
+            else:
+                fail_print(e, PrintChannel.ERROR, 'FALLBACK (AUTO) AUDIO QUALITY NOT AVAILABLE')
+        def retry_safe() -> Streamer | None: # disable risky silently
+            cls.FORCE_STREAM_API_CALLS = True
+            return cls.get_content_stream(content, use_qual_pref=use_qual_pref, allow_reconn=allow_reconn)
+        
+        try:
+            qual = cls.DOWNLOAD_QUALITY if use_qual_pref else cls.parse_dl_quality()[1]
+            allow_risky = content.file_ids and not cls.FORCE_STREAM_API_CALLS
+            Printer.logger(f'Fetching stream for {content.type_attr}:{content.id} at quality {qual.preferred.name}')
+            return risky(qual) if allow_risky else safe(qual)
         except FeederException as e:
-            if not use_qual_pref:
-                Printer.hashtaged(PrintChannel.ERROR, 'FAILED TO FETCH AUDIO FILE\n' +
-                                                      'FALLBACK (AUTO) AUDIO QUALITY NOT AVAILABLE')
-                return
-            preference = cls.DOWNLOAD_QUALITY.preferred.name
-            Printer.hashtaged(PrintChannel.WARNING, 'FAILED TO FETCH AUDIO FILE\n' +
-                                                   f'PREFERED AUDIO QUALITY {preference} NOT AVAILABLE - FALLING BACK TO AUTO')
-            return cls.get_content_stream(content, use_qual_pref=False)
+            return retry_qual(e)
         except RuntimeError as e:
-            error_arg = e.args[0]
-            if isinstance(error_arg, str) and 'Failed fetching audio key!' in error_arg:
-                gid, fileid = error_arg.split('! ')[1].split(', ')
-                Printer.hashtaged(PrintChannel.ERROR, 'FAILED TO FETCH AUDIO KEY\n' +
-                                                  'MAY BE CAUSED BY RATE LIMITS - CONSIDER INCREASING `BULK_WAIT_TIME`\n' +
+            if require_reconn(e): return retry_reconn(e)
+            elif isinstance(e.args[0], str) and 'Failed fetching audio key!' in e.args[0]:
+                gid, fileid = e.args[0].split('! ')[1].split(', ')
+                fail_print(e, PrintChannel.ERROR, 'FAILED TO FETCH AUDIO KEY - MAY BE CAUSED BY RATE LIMITS (CONSIDER INCREASING `BULK_WAIT_TIME`)\n' +
                                                  f'GID: {gid[5:]} - File_ID: {fileid[8:]}')
-                Printer.logger("\n".join(str(a) for a in e.args), PrintChannel.ERROR)
-            elif isinstance(error_arg, int):
-                Printer.hashtaged(PrintChannel.ERROR, 'FAILED TO FETCH AUDIO KEY\n' +
-                                                     f'(ASSUMED HTTP) RUNTIME ERROR - STATUS CODE {error_arg}')
-                Printer.logger("\n".join(str(a) for a in e.args), PrintChannel.ERROR)
-            else: raise
+            elif isinstance(e.args[0], int): # assume HTTP error
+                status_str = cls.api_status_str(e.args[0])
+                fail_print(e, PrintChannel.ERROR, f'(ASSUMED HTTP) RUNTIME ERROR - STATUS CODE {e.args[0]}\n' + status_str)
+            else: 
+                fail_print(e, PrintChannel.ERROR, 'AN UNEXPECTED RUNTIME ERROR OCCURED - CHECK LOGS FOR DETAILS')
+                Printer.logger(e, PrintChannel.ERROR)
+                # raise # aborts Query
         except ConnectionError as e:
-            if "Status code " not in e.args[0]: raise
-            status_code = e.args[0].split("Status code ")[1]
-            Printer.hashtaged(PrintChannel.ERROR, 'FAILED TO FETCH AUDIO FILE\n' +
-                                                 f'CONNECTION ERROR WHEN FETCHING CONTENT STREAM - STATUS CODE {status_code}')
-            Printer.logger("\n".join(str(a) for a in e.args), PrintChannel.ERROR)
+            if require_reconn(e): return retry_reconn(e)
+            elif isinstance(e.args[0], str) and "Status code " in e.args[0]:
+                status_code = int(e.args[0].split("Status code ")[1])
+                status_str = cls.api_status_str(status_code)
+                fail_print(e, PrintChannel.ERROR, f'CONNECTION ERROR WHEN FETCHING CONTENT STREAM - STATUS CODE {status_code}\n' + status_str)
+            else:
+                fail_print(e, PrintChannel.ERROR, 'AN UNEXPECTED CONNECTION ERROR OCCURED - CHECK LOGS FOR DETAILS')
+                Printer.logger(e, PrintChannel.ERROR)
+                # raise # aborts Query
         except Exception as e:
-            if risky_method:
-                cls.FORCE_STREAM_API_CALLS = True
-                return cls.get_content_stream(content, use_qual_pref=use_qual_pref)
-            Printer.hashtaged(PrintChannel.ERROR, 'FAILED TO FETCH AUDIO STREAM\n' +
-                                                  'AN UNEXPECTED ERROR OCCURED - CHECK LOGS FOR DETAILS')
-            Printer.traceback(e)
+            if require_reconn(e): return retry_reconn(e)
+            elif allow_risky: return retry_safe()
+            fail_print(e, PrintChannel.ERROR, 'AN UNEXPECTED ERROR OCCURED - CHECK LOGS FOR DETAILS')
+            Printer.logger(e, PrintChannel.ERROR)
         return None
     
     @classmethod
